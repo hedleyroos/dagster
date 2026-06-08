@@ -8,6 +8,7 @@ from urllib.parse import quote, urlencode
 import alembic.config
 import sqlalchemy
 import sqlalchemy.exc
+import sqlalchemy.pool as db_pool
 from dagster import _check as check
 from dagster._core.definitions.policy import Backoff, Jitter, calculate_delay
 
@@ -180,6 +181,44 @@ def create_pg_engine(
 
         register_do_connect_hook(engine, token_provider)
     return engine
+
+
+def _create_engine_with_optional_pool(
+    postgres_url: str,
+    inst_data: object | None,
+    token_provider: "PgTokenProvider | None" = None,
+) -> sqlalchemy.engine.Engine:
+    """Create a SQLAlchemy engine with optional connection pooling.
+
+    If ``pool_config`` is present in the instance config, a connection pool
+    (``QueuePool``) is used with the configured settings. Otherwise,
+    ``NullPool`` is used, preserving existing behavior.
+
+    This is intended to be called from the ``__init__`` methods of
+    ``PostgresRunStorage``, ``PostgresEventLogStorage``, and
+    ``PostgresScheduleStorage``.
+    """
+    pool_config: dict[str, object] | None = None
+    if inst_data is not None and hasattr(inst_data, "config_dict"):
+        pool_config = inst_data.config_dict.get("pool_config")  # type: ignore[union-attr]
+
+    if pool_config:
+        return create_pg_engine(
+            postgres_url,
+            token_provider,
+            isolation_level="AUTOCOMMIT",
+            pool_size=pool_config.get("pool_size", 20),
+            max_overflow=pool_config.get("max_overflow", 50),
+            pool_recycle=pool_config.get("pool_recycle", 1800),
+            pool_pre_ping=pool_config.get("pool_pre_ping", True),
+        )
+    else:
+        return create_pg_engine(
+            postgres_url,
+            token_provider,
+            isolation_level="AUTOCOMMIT",
+            poolclass=db_pool.NullPool,
+        )
 
 
 def get_token_provider_from_config(

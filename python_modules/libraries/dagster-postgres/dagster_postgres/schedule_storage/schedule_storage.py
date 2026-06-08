@@ -30,6 +30,7 @@ from sqlalchemy import event
 from sqlalchemy.engine import Connection
 
 from dagster_postgres.utils import (
+    _create_engine_with_optional_pool,
     create_pg_connection,
     create_pg_engine,
     get_token_provider_from_config,
@@ -86,12 +87,10 @@ class PostgresScheduleStorage(SqlScheduleStorage, ConfigurableClass):
         )
         self._token_provider = token_provider
 
-        # Default to not holding any connections open to prevent accumulating connections per DagsterInstance
-        self._engine = create_pg_engine(
-            self.postgres_url,
-            self._token_provider,
-            isolation_level="AUTOCOMMIT",
-            poolclass=db_pool.NullPool,
+        # Default to not holding any connections open to prevent accumulating connections per DagsterInstance.
+        # When pool_config is present in the instance config, a connection pool is used instead of NullPool.
+        self._engine = _create_engine_with_optional_pool(
+            self.postgres_url, self._inst_data, self._token_provider
         )
 
         # Stamp and create tables if the main table does not exist (we can't check alembic
