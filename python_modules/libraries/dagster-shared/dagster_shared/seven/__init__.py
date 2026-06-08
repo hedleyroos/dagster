@@ -1,11 +1,13 @@
 """Internal py2/3 compatibility library. A little more than six."""
 
+import hashlib
 import importlib.util
 import inspect
 import os
 import pkgutil
 import shlex
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from importlib.machinery import ModuleSpec
@@ -26,13 +28,90 @@ IS_PYTHON_3_12 = (sys.version_info[0], sys.version_info[1]) == (3, 12)
 IS_PYTHON_3_13 = (sys.version_info[0], sys.version_info[1]) == (3, 13)
 IS_PYTHON_3_14 = (sys.version_info[0], sys.version_info[1]) == (3, 14)
 
+# Thread-safety state for import_module_from_path (used when thread_safe=True).
+_import_locks: dict[str, threading.Lock] = {}
+_import_events: dict[str, threading.Event] = {}
+_import_meta_lock = threading.Lock()
+
+
+def _get_module_lock_and_event(
+    unique_module_name: str,
+) -> tuple[threading.Lock, threading.Event]:
+    """Get or create a lock and event for the given unique module name.
+
+    Keyed by the unique module name (which includes an MD5 hash of the file
+    path) rather than the raw file path, so that different module_name values
+    for the same file do not share a stale event.
+    """
+    with _import_meta_lock:
+        if unique_module_name not in _import_locks:
+            _import_locks[unique_module_name] = threading.Lock()
+            _import_events[unique_module_name] = threading.Event()
+        return _import_locks[unique_module_name], _import_events[unique_module_name]
+
+
 # TODO implement a generic import by name -- see https://stackoverflow.com/questions/301134/how-to-import-a-module-given-its-name
 
 
 # https://stackoverflow.com/a/67692/324449
-def import_module_from_path(module_name: str, path_to_file: str | Path) -> ModuleType:
+def import_module_from_path(
+    module_name: str, path_to_file: str | Path, thread_safe: bool = False
+) -> ModuleType:
     import importlib.util
 
+    if thread_safe:
+        # Thread-safe path: uses locking, unique module names (based on MD5
+        # hash of the absolute file path), event-based caching, and failure
+        # cleanup to prevent poisoned modules in sys.modules.
+        abs_path = os.path.abspath(path_to_file)
+        path_hash = hashlib.md5(abs_path.encode()).hexdigest()[:8]
+        unique_module_name = f"{module_name}_{path_hash}"
+
+        spec = importlib.util.spec_from_file_location(unique_module_name, path_to_file)
+        if spec is None:
+            raise Exception(
+                f"Can not import module {module_name} from path {path_to_file},"
+                " unable to load spec."
+            )
+
+        module_lock, loaded_event = _get_module_lock_and_event(unique_module_name)
+
+        # Fast path: already loaded by another thread.
+        if loaded_event.is_set():
+            return sys.modules[spec.name]
+
+        with module_lock:
+            # Double-check inside lock.
+            if loaded_event.is_set():
+                return sys.modules[spec.name]
+
+            # Check for an already-correctly-loaded module in sys.modules.
+            if spec.name in sys.modules and spec.origin:
+                existing = sys.modules[spec.name]
+                existing_file = getattr(existing, "__file__", None)
+                if existing_file and os.path.abspath(existing_file) == os.path.abspath(
+                    spec.origin
+                ):
+                    loaded_event.set()
+                    return existing
+
+            # Create and execute the module. Register it in sys.modules before
+            # exec so that recursive imports within the module can resolve it.
+            # On failure we evict it so that subsequent attempts get a clean
+            # slate rather than a poisoned half-loaded module.
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            try:
+                assert spec.loader
+                spec.loader.exec_module(module)
+            except Exception:
+                sys.modules.pop(spec.name, None)
+                raise
+
+            loaded_event.set()
+            return module
+
+    # Original code path (unchanged, default).
     spec = importlib.util.spec_from_file_location(module_name, path_to_file)
     if spec is None:
         raise Exception(
