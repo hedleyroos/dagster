@@ -720,6 +720,14 @@ def _execute_step_command_body(
     required=False,
     help="[INTERNAL] Serialized DefsStateInfo to use for the server.",
 )
+@click.option(
+    "--use-threads-for-run-execution",
+    is_flag=True,
+    required=False,
+    default=False,
+    help="Execute runs in threads instead of subprocesses (reduced memory, recommended for IO-bound workloads).",
+    envvar="DAGSTER_GRPC_USE_THREADS_FOR_RUN_EXECUTION",
+)
 @python_pointer_options
 def grpc_command(
     port: int | None,
@@ -741,6 +749,7 @@ def grpc_command(
     instance_ref: str | None,
     enable_metrics: bool = False,
     defs_state_info: str | None = None,
+    use_threads_for_run_execution: bool = False,
     **other_opts: Any,
 ) -> None:
     # deferring for import perf
@@ -843,6 +852,7 @@ def grpc_command(
         defs_state_info=deserialize_value(defs_state_info, DefsStateInfo)
         if defs_state_info
         else None,
+        use_threads_for_run_execution=use_threads_for_run_execution,
     )
 
     server = DagsterGrpcServer(

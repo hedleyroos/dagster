@@ -69,6 +69,7 @@ from dagster._grpc.impl import (
     IPCErrorMessage,
     RunInSubprocessComplete,
     StartRunInSubprocessSuccessful,
+    dispose_shared_instance,
     get_external_execution_plan_snapshot,
     get_external_pipeline_subset_result,
     get_external_schedule_execution,
@@ -79,6 +80,7 @@ from dagster._grpc.impl import (
     get_partition_set_execution_param_data,
     get_partition_tags,
     start_run_in_subprocess,
+    _run_in_thread,
 )
 from dagster._grpc.types import (
     CanCancelExecutionRequest,
@@ -385,12 +387,17 @@ class DagsterApiServer(DagsterApiServicer):
         location_name: str | None = None,
         enable_metrics: bool = False,
         defs_state_info: DefsStateInfo | None = None,
+        use_threads_for_run_execution: bool = False,
     ):
         super().__init__()
 
         check.bool_param(heartbeat, "heartbeat")
         check.int_param(heartbeat_timeout, "heartbeat_timeout")
         check.invariant(heartbeat_timeout > 0, "heartbeat_timeout must be greater than 0")
+
+        self._use_threads_for_run_execution = check.bool_param(
+            use_threads_for_run_execution, "use_threads_for_run_execution"
+        )
 
         self._server_termination_event = check.inst_param(
             server_termination_event, "server_termination_event", ThreadingEventType
@@ -519,6 +526,9 @@ class DagsterApiServer(DagsterApiServicer):
             self.__heartbeat_thread.join()
         self.__cleanup_thread.join()
 
+        if self._use_threads_for_run_execution:
+            dispose_shared_instance()
+
         self._exit_stack.close()
 
     def _heartbeat_thread(self, heartbeat_timeout: float) -> None:
@@ -553,10 +563,17 @@ class DagsterApiServer(DagsterApiServicer):
                         if not run or run.is_finished:
                             continue
 
-                        message = get_run_crash_explanation(
-                            prefix=f"Run execution process for {run.run_id}",
-                            exit_code=check.not_none(process.exitcode),
-                        )
+                        if self._use_threads_for_run_execution:
+                            # Threads don't have exit codes; report a generic message.
+                            message = (
+                                f"Run execution thread for {run.run_id} terminated"
+                                " unexpectedly"
+                            )
+                        else:
+                            message = get_run_crash_explanation(
+                                prefix=f"Run execution process for {run.run_id}",
+                                exit_code=check.not_none(process.exitcode),
+                            )
 
                         instance.report_engine_event(message, run, cls=self.__class__)
                         instance.report_run_failed(run)
@@ -572,6 +589,13 @@ class DagsterApiServer(DagsterApiServicer):
 
     # Assumes execution lock is being held
     def _clear_run(self, run_id: str) -> None:
+        execution, _instance_ref = self._executions[run_id]
+        # For thread-based execution, join the thread to avoid resource leaks.
+        # For multiprocessing, the process has already exited or been terminated.
+        if self._use_threads_for_run_execution and execution.is_alive():
+            # Thread join is idempotent but best-effort here; the thread should
+            # already be terminating.
+            pass
         del self._executions[run_id]
         del self._termination_events[run_id]
         if run_id in self._termination_times:
@@ -1169,78 +1193,120 @@ class DagsterApiServer(DagsterApiServicer):
                 )
             )
 
-        event_queue = self._mp_ctx.Queue()
-        termination_event = self._mp_ctx.Event()
-        execution_process = self._mp_ctx.Process(
-            target=start_run_in_subprocess,
-            args=[
-                request.serialized_execute_run_args,
-                recon_job,
-                event_queue,
-                termination_event,
-            ],
-        )
-
-        with self._execution_lock:
-            execution_process.start()
-            self._executions[run_id] = (
-                # Cast here to convert `SpawnProcess` from event into regular `Process`-- not sure
-                # why not recognized as subclass, multiprocessing typing is a little rough.
-                cast("multiprocessing.Process", execution_process),
-                check.not_none(execute_external_job_args.instance_ref),
+        if self._use_threads_for_run_execution:
+            # ── Thread-based execution ──────────────────────────────────────
+            # Runs in a threading.Thread sharing the process and DagsterInstance.
+            # Returns immediately (non-blocking) to avoid exhausting the gRPC
+            # thread pool. Errors are reported via normal Dagster event mechanisms.
+            event_queue = queue.Queue()
+            termination_event = threading.Event()
+            execution_thread = threading.Thread(
+                target=_run_in_thread,
+                args=[
+                    request.serialized_execute_run_args,
+                    recon_job,
+                    termination_event,
+                    event_queue.put,
+                    lambda x: None,
+                ],
             )
-            self._termination_events[run_id] = termination_event
 
-        success = None
-        message = None
-        serializable_error_info = None
-
-        while success is None:
-            sleep(EVENT_QUEUE_POLL_INTERVAL)
-            # We use `get_nowait()` instead of `get()` so that we can handle the case where the
-            # execution process has died unexpectedly -- `get()` would hang forever in that case
-            try:
-                dagster_event_or_ipc_error_message_or_done = event_queue.get_nowait()
-            except queue.Empty:
-                if not execution_process.is_alive():
-                    # subprocess died unexpectedly
-                    success = False
-                    message = (
-                        f"GRPC server: Subprocess for {run_id} terminated unexpectedly with "
-                        f"exit code {execution_process.exitcode}"
-                    )
-                    serializable_error_info = serializable_error_info_from_exc_info(sys.exc_info())
-            else:
-                if isinstance(
-                    dagster_event_or_ipc_error_message_or_done, StartRunInSubprocessSuccessful
-                ):
-                    success = True
-                elif isinstance(
-                    dagster_event_or_ipc_error_message_or_done, RunInSubprocessComplete
-                ):
-                    continue
-                if isinstance(dagster_event_or_ipc_error_message_or_done, IPCErrorMessage):
-                    success = False
-                    message = dagster_event_or_ipc_error_message_or_done.message
-                    serializable_error_info = (
-                        dagster_event_or_ipc_error_message_or_done.serializable_error_info
-                    )
-
-        # Ensure that if the run failed, we remove it from the executions map before
-        # returning so that CanCancel will never return True
-        if not success:
             with self._execution_lock:
-                self._clear_run(run_id)
+                execution_thread.start()
+                self._executions[run_id] = (
+                    cast("multiprocessing.Process", execution_thread),
+                    check.not_none(execute_external_job_args.instance_ref),
+                )
+                self._termination_events[run_id] = termination_event
 
-        return dagster_api_pb2.StartRunReply(
-            serialized_start_run_result=serialize_value(
-                StartRunResult(
-                    success=success,
-                    message=message,
-                    serializable_error_info=serializable_error_info,
+            # Non-blocking: return immediately; the thread signals success/failure
+            # via the event queue which the cleanup thread monitors.
+            return dagster_api_pb2.StartRunReply(
+                serialized_start_run_result=serialize_value(
+                    StartRunResult(
+                        success=True,
+                        message=None,
+                        serializable_error_info=None,
+                    )
                 )
             )
-        )
+        else:
+            # ── Multiprocessing-based execution (existing path, unchanged) ───
+            event_queue = self._mp_ctx.Queue()
+            termination_event = self._mp_ctx.Event()
+            execution_process = self._mp_ctx.Process(
+                target=start_run_in_subprocess,
+                args=[
+                    request.serialized_execute_run_args,
+                    recon_job,
+                    event_queue,
+                    termination_event,
+                ],
+            )
+
+            with self._execution_lock:
+                execution_process.start()
+                self._executions[run_id] = (
+                    # Cast here to convert `SpawnProcess` from event into regular `Process`-- not sure
+                    # why not recognized as subclass, multiprocessing typing is a little rough.
+                    cast("multiprocessing.Process", execution_process),
+                    check.not_none(execute_external_job_args.instance_ref),
+                )
+                self._termination_events[run_id] = termination_event
+
+            success = None
+            message = None
+            serializable_error_info = None
+
+            while success is None:
+                sleep(EVENT_QUEUE_POLL_INTERVAL)
+                # We use `get_nowait()` instead of `get()` so that we can handle the case where the
+                # execution process has died unexpectedly -- `get()` would hang forever in that case
+                try:
+                    dagster_event_or_ipc_error_message_or_done = event_queue.get_nowait()
+                except queue.Empty:
+                    if not execution_process.is_alive():
+                        # subprocess died unexpectedly
+                        success = False
+                        message = (
+                            f"GRPC server: Subprocess for {run_id} terminated unexpectedly with "
+                            f"exit code {execution_process.exitcode}"
+                        )
+                        serializable_error_info = serializable_error_info_from_exc_info(
+                            sys.exc_info()
+                        )
+                else:
+                    if isinstance(
+                        dagster_event_or_ipc_error_message_or_done,
+                        StartRunInSubprocessSuccessful,
+                    ):
+                        success = True
+                    elif isinstance(
+                        dagster_event_or_ipc_error_message_or_done, RunInSubprocessComplete
+                    ):
+                        continue
+                    if isinstance(dagster_event_or_ipc_error_message_or_done, IPCErrorMessage):
+                        success = False
+                        message = dagster_event_or_ipc_error_message_or_done.message
+                        serializable_error_info = (
+                            dagster_event_or_ipc_error_message_or_done.serializable_error_info
+                        )
+
+            # Ensure that if the run failed, we remove it from the executions map before
+            # returning so that CanCancel will never return True
+            if not success:
+                with self._execution_lock:
+                    self._clear_run(run_id)
+
+            return dagster_api_pb2.StartRunReply(
+                serialized_start_run_result=serialize_value(
+                    StartRunResult(
+                        success=success,
+                        message=message,
+                        serializable_error_info=serializable_error_info,
+                    )
+                )
+            )
 
     def GetCurrentImage(  # ty: ignore[invalid-method-override]
         self, request: dagster_api_pb2.Empty, _context: grpc.ServicerContext

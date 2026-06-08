@@ -1,5 +1,6 @@
 """Workhorse functions for individual API requests."""
 
+import importlib
 import os
 import sys
 import threading
@@ -588,3 +589,165 @@ def get_notebook_data(notebook_path):
     with open(requested_path, "rb") as f:
         content = f.read()
         return content
+
+
+# ── Thread-based run execution support ────────────────────────────────────────
+# When use_threads_for_run_execution=True is set on the gRPC server, runs execute
+# in threading.Thread instead of multiprocessing.Process. This reduces memory
+# (no duplicate Python interpreter per run) and avoids import lock contention.
+# The following functions support that mode.
+
+# Shared DagsterInstance for thread-based execution. DagsterInstance.from_ref()
+# may only be called once (MayHaveInstanceWeakref single-registration constraint),
+# so all threads share a single instance guarded by double-checked locking.
+_shared_instance: DagsterInstance | None = None
+_shared_instance_lock = threading.Lock()
+
+
+def _prewarm_dagster_imports() -> None:
+    """Pre-import modules needed by DagsterInstance.from_ref().
+
+    In thread-based execution, concurrent calls to from_ref() trigger Python
+    import lock contention which can cause cryptic ``module has no attribute``
+    errors. Pre-importing avoids this.
+    """
+    modules = [
+        "dagster._core.instance.instance",
+        "dagster._core.instance.ref",
+        "dagster._config",
+        "dagster._config.config_type",
+        "dagster._config.validate",
+        "dagster._config.process",
+        "dagster._core.storage.runs.sql_run_storage",
+        "dagster._core.storage.event_log.sql_event_log",
+        "dagster._core.storage.schedules.sql_schedule_storage",
+        "dagster._core.storage.local_compute_log_manager",
+        "dagster._core.storage.base_storage",
+        "dagster._core.secrets.env_file",
+        "dagster_postgres",
+        "dagster_postgres.storage",
+        "dagster_postgres.run_storage",
+        "dagster_postgres.run_storage.run_storage",
+        "dagster_postgres.event_log",
+        "dagster_postgres.event_log.event_log",
+        "dagster_postgres.schedule_storage",
+        "dagster_postgres.schedule_storage.schedule_storage",
+        "dagster_postgres.utils",
+        "dagster._serdes",
+        "dagster._serdes.config_class",
+        "dagster._serdes.serdes",
+        "dagster._core.storage.captured_log_manager",
+        "dagster._core.storage.noop_compute_log_manager",
+        "sqlalchemy",
+        "sqlalchemy.engine",
+        "sqlalchemy.pool",
+    ]
+    for mod in modules:
+        try:
+            importlib.import_module(mod)
+        except ImportError:
+            pass
+
+
+def _get_or_create_shared_instance(instance_ref: InstanceRef) -> DagsterInstance:
+    """Get or create a shared DagsterInstance for thread-based execution.
+
+    DagsterInstance.from_ref() registers a weak reference that only allows one
+    call. By sharing a single instance across all threads, we avoid this
+    limitation and the import lock deadlocks from concurrent from_ref() calls.
+    """
+    global _shared_instance
+
+    if _shared_instance is None:
+        with _shared_instance_lock:
+            if _shared_instance is None:
+                _prewarm_dagster_imports()
+                _shared_instance = DagsterInstance.from_ref(instance_ref)
+
+    return _shared_instance
+
+
+def dispose_shared_instance() -> None:
+    """Dispose the shared DagsterInstance, if one exists.
+
+    Called on gRPC server shutdown when thread-based execution was used.
+    """
+    global _shared_instance
+    with _shared_instance_lock:
+        if _shared_instance is not None:
+            # DagsterInstance is a context manager; __exit__ cleans up resources
+            _shared_instance.__exit__(None, None, None)
+            _shared_instance = None
+
+
+def _run_in_thread(
+    serialized_execute_run_args: str,
+    recon_pipeline: ReconstructableJob,
+    termination_event: threading.Event,
+    subprocess_status_handler,
+    run_event_handler,
+) -> None:
+    """Execute a Dagster run in a thread (instead of a subprocess).
+
+    Analogous to ``_run_in_subprocess`` but runs in-process, sharing the
+    DagsterInstance via ``_get_or_create_shared_instance``.
+    """
+    try:
+        execute_run_args = deserialize_value(
+            serialized_execute_run_args, ExecuteExternalJobArgs
+        )
+        run_id = execute_run_args.run_id
+        instance = _get_or_create_shared_instance(execute_run_args.instance_ref)
+        dagster_run = instance.get_run_by_id(execute_run_args.run_id)
+
+        if not dagster_run:
+            raise DagsterRunNotFoundError(
+                f"gRPC server could not load run {execute_run_args.run_id} in order to execute it."
+                " Make sure that the gRPC server has access to your run storage.",
+                invalid_run_id=execute_run_args.run_id,
+            )
+
+        pid = os.getpid()
+
+    except Exception:
+        serializable_error_info = serializable_error_info_from_exc_info(sys.exc_info())
+        event = IPCErrorMessage(
+            serializable_error_info=serializable_error_info,
+            message=f"Error during RPC setup for executing run: {serializable_error_info.message}",
+        )
+        subprocess_status_handler(event)
+        subprocess_status_handler(RunInSubprocessComplete())
+        return
+
+    # Signal success immediately so StartRun RPC returns non-blocking.
+    subprocess_status_handler(StartRunInSubprocessSuccessful())
+
+    run_event_handler(
+        instance.report_engine_event(
+            f"Started thread for run (pid: {pid}).",
+            dagster_run,
+            EngineEventData.in_process(pid),
+        )
+    )
+
+    try:
+        for event in core_execute_run(
+            recon_pipeline, dagster_run, instance, inject_env_vars=False
+        ):
+            run_event_handler(event)
+    except (KeyboardInterrupt, DagsterExecutionInterruptedError):
+        instance.report_engine_event(
+            message="Run execution terminated by interrupt",
+            dagster_run=dagster_run,
+        )
+        raise
+    except Exception:
+        instance.report_engine_event(
+            "An exception was thrown during execution that is likely a framework error, "
+            "rather than an error in user code.",
+            dagster_run,
+            EngineEventData.engine_error(
+                serializable_error_info_from_exc_info(sys.exc_info())
+            ),
+        )
+        raise
