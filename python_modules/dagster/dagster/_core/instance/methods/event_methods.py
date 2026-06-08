@@ -3,6 +3,7 @@
 import logging
 import logging.config
 import sys
+import threading
 import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Optional, Union
@@ -441,33 +442,64 @@ class EventMethods:
         self.report_dagster_event(dagster_event, run_id=dagster_run.run_id, log_level=logging.ERROR)
         return dagster_event
 
+    # Lock to protect lazy initialization of cache attributes on the mixin.
+    _yaml_handlers_init_lock = threading.Lock()
+
     def get_yaml_python_handlers(self) -> Sequence[logging.Handler]:
-        """Get YAML-defined Python logging handlers."""
-        if self._settings_impl:
-            logging_config = self._instance.get_python_log_dagster_handler_config()
+        """Get YAML-defined Python logging handlers.
 
-            if logging_config:
-                beta_warning("Handling yaml-defined logging configuration")
+        Result is cached after first call because the handler configuration
+        never changes during a DagsterInstance's lifetime. Caching also
+        prevents deadlocks from concurrent calls to dictConfig(), which is
+        documented as not thread-safe.
+        """
+        # Lazy initialization of cache attributes (mixin class, no __init__).
+        # Guarded by a class-level lock so two threads don't race on init.
+        if not hasattr(self, "_yaml_handlers_initialized"):
+            with EventMethods._yaml_handlers_init_lock:
+                if not hasattr(self, "_yaml_handlers_initialized"):
+                    self._yaml_handlers_cache: list = []
+                    self._yaml_handlers_initialized = False
+                    self._yaml_handlers_lock = threading.Lock()
 
-            # Handlers can only be retrieved from dictConfig configuration if they are attached
-            # to a logger. We add a dummy logger to the configuration that allows us to access user
-            # defined handlers.
-            handler_names = logging_config.get("handlers", {}).keys()
+        # Fast-path: return cached result without acquiring lock
+        if self._yaml_handlers_initialized:
+            return self._yaml_handlers_cache
 
-            dagster_dummy_logger_name = "dagster_dummy_logger"
+        with self._yaml_handlers_lock:
+            # Double-check inside lock
+            if self._yaml_handlers_initialized:
+                return self._yaml_handlers_cache
 
-            processed_dict_conf = {
-                "version": 1,
-                "disable_existing_loggers": False,
-                "loggers": {dagster_dummy_logger_name: {"handlers": handler_names}},
-            }
-            processed_dict_conf.update(logging_config)
+            if self._settings_impl:
+                logging_config = self._instance.get_python_log_dagster_handler_config()
 
-            logging.config.dictConfig(processed_dict_conf)
+                if logging_config:
+                    beta_warning("Handling yaml-defined logging configuration")
 
-            dummy_logger = logging.getLogger(dagster_dummy_logger_name)
-            return dummy_logger.handlers
-        return []
+                # Handlers can only be retrieved from dictConfig configuration if they are attached
+                # to a logger. We add a dummy logger to the configuration that allows us to access user
+                # defined handlers.
+                handler_names = logging_config.get("handlers", {}).keys()
+
+                dagster_dummy_logger_name = "dagster_dummy_logger"
+
+                processed_dict_conf = {
+                    "version": 1,
+                    "disable_existing_loggers": False,
+                    "loggers": {dagster_dummy_logger_name: {"handlers": handler_names}},
+                }
+                processed_dict_conf.update(logging_config)
+
+                logging.config.dictConfig(processed_dict_conf)
+
+                dummy_logger = logging.getLogger(dagster_dummy_logger_name)
+                self._yaml_handlers_cache = list(dummy_logger.handlers)
+            else:
+                self._yaml_handlers_cache = []
+
+            self._yaml_handlers_initialized = True
+            return self._yaml_handlers_cache
 
     def get_event_log_handler(self) -> "_EventListenerLogHandler":
         """Get event log handler."""
